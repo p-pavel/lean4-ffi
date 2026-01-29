@@ -56,9 +56,10 @@ Keep this section order and numbering. After edits, **verify there are no duplic
 5. **Passing and returning Lean values (owned)** — `lean_object*`, consume owned args, return owned; when to use `@&` vs owned.
 6. **Reverse FFI (`@[export]`)** — Lean exposes symbol; C declares and calls; init sequence (lean_initialize_runtime_module, lean_initialize, module init, lean_io_mark_end_initialization); summary table C→Lean vs Lean→C.
 7. **External objects: lifecycle and finalization** — Register class (finalize, foreach); wrap/unwrap; **example: file handle** with automatic `fclose` in finalizer (Lean: `FileHandle`, `openFile`, `readLine`; C: `lean_register_external_class`, `lean_alloc_external`, `lean_get_external_data`).
-8. **Boxing and unboxing (FFI helpers)** — Quick reference table (USize, Unit, String, Nat/Int, Float, Float32, Arrays); pointer to §2 for unboxed-at-boundary; pointer to §1.3.
-9. **Lake: linking C/C++ and using `@[extern]`** — Where to put C/C++ code, include path, object files, `moreLinkObjs`, shared library / `precompileModules` for interpreter and `#eval`.
-10. **Where to look in the Lean 4 tree** — Table: topic → stdlib path or doc link; include §4 and §6 for in-guide refs.
+8. **Scalar arrays (ByteArray, FloatArray) on the C side** — Generic sarray vs ByteArray vs FloatArray; accessing elements (uget/uset, lean_sarray_cptr); allocating and returning (lean_alloc_sarray, set m_size, return); using array as C buffer (lean_sarray_cptr + lean_sarray_size); set and shared vs exclusive (copy-on-write in *_uset; direct writes only when exclusive). See §1.6, runtime object.cpp, socket.lean.
+9. **Boxing and unboxing (FFI helpers)** — Quick reference table (USize, Unit, String, Nat/Int, Float, Float32, Arrays); pointer to §2 for unboxed-at-boundary; pointer to §1.3; §8 for scalar arrays.
+10. **Lake: linking C/C++ and using `@[extern]`** — Where to put C/C++ code, include path, object files, `moreLinkObjs`, shared library / `precompileModules` for interpreter and `#eval`.
+11. **Where to look in the Lean 4 tree** — Table: topic → stdlib path or doc link; include §4, §6, §8 for in-guide refs.
 
 ---
 
@@ -92,7 +93,7 @@ Keep this section order and numbering. After edits, **verify there are no duplic
    - Open every URL in `FFI.md` (reference, find/?domain=…, GitHub). Fix or replace broken links.
 
 6. **Section numbering**  
-   - Ensure sections are numbered 1–10 with no duplicate numbers. Update any **§N** references if sections were added or removed.
+   - Ensure sections are numbered 1–11 (or current end) with no duplicate numbers. Update any **§N** references if sections were added or removed.
 
 7. **Version in disclaimer**  
    - Set the “written with **Lean 4.x.y**” (or similar) in the first paragraph to the target version.
@@ -113,7 +114,7 @@ Keep this section order and numbering. After edits, **verify there are no duplic
 Before considering the guide done (new or updated):
 
 - [ ] All external links open and point to the right place.
-- [ ] Section headings are unique and numbered 1 through 10 (or current end).
+- [ ] Section headings are unique and numbered 1 through 11 (or current end).
 - [ ] Every **§N** reference points to the correct section.
 - [ ] No project-specific names (e.g. `P1`, `Glue`) in examples.
 - [ ] IO error examples use `lean_mk_io_user_error` or `lean_mk_io_error_*`, never raw `lean_mk_string` as the error payload.

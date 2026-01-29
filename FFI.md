@@ -69,7 +69,7 @@ The C/C++ side of the FFI is implemented against the runtime API declared in `le
 - **Object arrays** — **`lean_array_size`**, **`lean_array_cptr`**, **`lean_array_get_core`**, **`lean_array_set_core`**, **`lean_alloc_array`**, **`lean_array_push`**, etc. Lean `Array α` is represented as `lean_array_object`.
 - **Scalar arrays** — **`lean_sarray_size`**, **`lean_sarray_cptr`**, **`lean_sarray_elem_size`**. **ByteArray** is a scalar array with element size 1: **`lean_byte_array_size`** (in Lean, `ByteArray.size` calls `lean_sarray_size`), **`lean_byte_array_uget`** / **`lean_byte_array_uset`**, **`lean_alloc_sarray(1, ...)`** for allocation. **FloatArray** uses **`lean_float_array_*`** helpers.
 
-*Usage in Lean:* `Init/Data/ByteArray/Basic.lean` uses `lean_sarray_size` (via extern `lean_byte_array_size`); the runtime uses array and sarray APIs for buffers and data structures.
+*Usage in Lean:* `Init/Data/ByteArray/Basic.lean` uses `lean_sarray_size` (via extern `lean_byte_array_size`); the runtime uses array and sarray APIs for buffers and data structures. See **§8** for scalar arrays on the C side (element access, allocation, buffers, set and shared/exclusive).
 
 ### 1.7 IO results
 
@@ -521,7 +521,43 @@ For a C++ struct that needs `delete` in the finalizer and has no Lean fields, se
 
 ---
 
-## 8. Boxing and unboxing (FFI helpers)
+## 8. Scalar arrays (ByteArray, FloatArray) on the C side
+
+The runtime represents **scalar arrays** (packed elements, no pointers) as **`LeanScalarArray`** (tag 248). **ByteArray** and **FloatArray** are the only two *named* scalar array types in Lean; both use this representation and have dedicated C helpers in `lean.h`. For other element sizes you use the **generic sarray** API and index manually.
+
+### Three layers
+
+- **Generic sarray** — **`lean_sarray_size(o)`**, **`lean_sarray_cptr(o)`** → `uint8_t*`, **`lean_sarray_elem_size(o)`**, **`lean_sarray_capacity(o)`**, **`lean_alloc_sarray(elem_size, size, capacity)`**. There are no typed get/set helpers; use the byte pointer and `elem_size` to compute offsets (e.g. for `double`: `((double*)lean_sarray_cptr(o))[i]`). See the comment in `lean.h`: “Remark: expand sarray API after we add better support in the compiler.”
+- **ByteArray** — Element size 1. **`lean_byte_array_size`**, **`lean_byte_array_uget(a, i)`** / **`lean_byte_array_uset(a, i, v)`**, **`lean_byte_array_push`**, **`lean_mk_empty_byte_array(capacity)`**, **`lean_alloc_sarray(1, size, capacity)`**. Stdlib: `Init/Data/ByteArray/Basic.lean`.
+- **FloatArray** — Element size `sizeof(double)`. **`lean_float_array_size`**, **`lean_float_array_cptr(a)`** → `double*`, **`lean_float_array_uget`** / **`lean_float_array_uset`**, **`lean_float_array_push`**, **`lean_mk_empty_float_array(capacity)`**, **`lean_alloc_sarray(sizeof(double), ...)`**.
+
+### Accessing elements
+
+- **ByteArray / FloatArray:** Use **`lean_byte_array_uget`** / **`lean_byte_array_uset`** and **`lean_float_array_uget`** / **`lean_float_array_uset`** (all in `lean.h`). For borrowed arrays use `b_lean_obj_arg` and do not decref.
+- **Generic sarray:** Read/write via **`lean_sarray_cptr(o)`** and **`lean_sarray_elem_size(o)`** (e.g. `memcpy` or index with the correct stride). The runtime does this in `object.cpp` (e.g. `lean_byte_array_mk`, `lean_float_array_push`).
+
+### Allocating and returning scalar arrays
+
+To create a scalar array in C and return it to Lean (e.g. as `IO ByteArray`):
+
+1. **Allocate:** **`lean_alloc_sarray(elem_size, size, capacity)`** — `size` is the logical length; `capacity` must be ≥ `size`. For ByteArray use `elem_size = 1`; for FloatArray use `sizeof(double)`.
+2. **Fill:** Use **`lean_sarray_cptr(r)`** (or **`lean_float_array_cptr(r)`** for FloatArray) and write into the buffer. If the logical length is less than capacity (e.g. after a read), set **`lean_to_sarray(r)->m_size = n`**.
+3. **Return:** Return the object (e.g. **`lean_io_result_mk_ok(r)`**). The caller receives ownership.
+
+**Example (receive into ByteArray, return to Lean):** allocate with **`lean_alloc_sarray(1, 0, maxBytes)`**, pass **`lean_sarray_cptr(buf)`** and length to C (e.g. `recv(fd, lean_sarray_cptr(buf), maxBytes, 0)`), set **`lean_to_sarray(buf)->m_size = recvBytes`**, then return **`lean_io_result_mk_ok(buf)`**. See the [socket.lean](https://github.com/hargonix/socket.lean) `Socket.recv` implementation. The runtime also does this in **`lean_string_to_utf8`** (alloc sarray, `memcpy`, return).
+
+### Using an array as a C buffer (pointer + length)
+
+When C expects a `void*` buffer and a size (e.g. `send`, `read`), pass **`lean_sarray_cptr(buf)`** and **`lean_sarray_size(buf)`**. Do not decref a borrowed buffer; use **`b_lean_obj_arg`** for the parameter. Example (send): **`send(fd, lean_sarray_cptr(buf), lean_sarray_size(buf), 0)`**. Again, socket send/recv in [socket.lean](https://github.com/hargonix/socket.lean) are good references.
+
+### Set operations and shared vs. exclusive arrays
+
+- **Official set API (**`lean_byte_array_uset`**, **`lean_float_array_uset`**):** These helpers in `lean.h` implement **copy-on-write**. They check **`lean_is_exclusive(a)`**; if the array is shared they copy first (e.g. **`lean_copy_byte_array(a)`**), then mutate the copy. So you may call them on shared arrays; you must use the **return value** (the possibly new array), not assume in-place update.
+- **Direct writes to the buffer:** If you write through **`lean_sarray_cptr(a)`** (e.g. `((uint8_t*)lean_sarray_cptr(a))[i] = x`) without using the `*_uset` API, you **must** ensure the array is **exclusive** (e.g. **`lean_is_exclusive(a)`** true, or you have just allocated/copied it). Otherwise you mutate shared data and can break immutability or cause races. When in doubt, use the official set API or copy first (**`lean_copy_byte_array`** / **`lean_sarray_ensure_exclusive`** in the runtime).
+
+---
+
+## 9. Boxing and unboxing (FFI helpers)
 
 Quick reference (see `lean.h` for the full API). See **§2** for which types are passed unboxed at the FFI boundary.
 
@@ -533,13 +569,13 @@ Quick reference (see `lean.h` for the full API). See **§2** for which types are
 | `Nat`/`Int`| `lean_is_scalar`, `lean_unbox`, `lean_box` | bignum or scalar encoding |
 | `Float`    | `lean_box_float`, `lean_unbox_float` | At FFI boundary: passed as `double`. Use box/unbox when building or reading heap values from C. |
 | `Float32`  | `lean_box_float32`, `lean_unbox_float32` | At FFI boundary: passed as `float`. |
-| Arrays     | `lean_sarray_*`, `lean_byte_array_*`  | see [Array FFI](https://lean-lang.org/doc/reference/latest/find/?domain=Verso.Genre.Manual.section&name=array-ffi) |
+| Arrays     | `lean_sarray_*`, `lean_byte_array_*`  | **§8** for scalar arrays; [Array FFI](https://lean-lang.org/doc/reference/latest/find/?domain=Verso.Genre.Manual.section&name=array-ffi) |
 
 See **§1.3** for the general meaning of boxing/unboxing and the main groups in `lean.h`. Unsigned or small int types may be boxed in the runtime; the ABI then passes them as `lean_object*` and you use the corresponding box/unbox helpers. The reference and `lean.h` are the authority.
 
 ---
 
-## 9. Lake: linking C/C++ and using `@[extern]`
+## 10. Lake: linking C/C++ and using `@[extern]`
 
 - Implement the external symbols in `.c` or `.cpp` files; include `lean/lean.h`. Get the include path from `lean --print-libdir` (e.g. `$(lean --print-libdir)/include`).
 - Compile to object files with the same conventions as the Lean toolchain (e.g. `-fPIC` for shared libraries).
@@ -548,11 +584,12 @@ See **§1.3** for the general meaning of boxing/unboxing and the main groups in 
 
 ---
 
-## 10. Where to look in the Lean 4 tree
+## 11. Where to look in the Lean 4 tree
 
 | Topic            | Location |
 |------------------|----------|
 | **Borrowed args**| `Init/Data/ByteArray/Basic.lean` (`@& ByteArray`), `Init/System/IO.lean` (`@& String` for paths, etc.) |
+| **Scalar arrays (ByteArray, FloatArray)** | **§8** of this guide; runtime `object.cpp`; [socket.lean](https://github.com/hargonix/socket.lean) (send/recv buffers) |
 | **IO results**   | Search for `lean_io_result_mk_ok`, `lean_io_result_mk_error` in the Lean 4 repo; runtime and `Init/System/IO.lean` |
 | **IO errors (errno → constructor)** | **§4** of this guide |
 | **Numerics / tagging** | `Init/Data/SInt/Basic.lean` (`tagged_return`, small int externs) |
